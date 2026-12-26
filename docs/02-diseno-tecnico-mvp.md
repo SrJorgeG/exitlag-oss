@@ -200,6 +200,13 @@ Los paquetes de juego suelen ser pequeños, así que el umbral de 512 B cubre ca
 5. **Mover paquetes.** Leer del TUN, filtrar por protocolo y puerto del perfil, cifrar y enviar por UDP. Lo que vuelve se descifra, se deduplica y se escribe en el TUN.
 6. **Limpiar al salir.** Borrar las rutas añadidas y cerrar el adaptador, también si el proceso termina de forma inesperada, guardando la lista de rutas en disco para restaurar al arrancar.
 
+> **Implementado en la fase 1 (cambios frente a este diseño):**
+>
+> - La red del túnel es `10.99.0.2/24` y todo se configura con la API de IP Helper, no con `netsh`: el perfil de R6S tiene 927 prefijos.
+> - No hay ruta `/32` hacia el relay. Su IP se resta de los prefijos y los sockets del cliente van atados a la interfaz física (`IP_UNICAST_IF`), así que no quedan rutas ajenas que limpiar.
+> - No se guarda la lista de rutas en disco: cuelgan del adaptador Wintun, que desaparece con el proceso.
+> - Lo capturado que no es del juego sale por la conexión normal con un NAT en espacio de usuario. TCP pasa por un proxy transparente (smoltcp), porque Windows no permite enviar TCP por sockets en bruto.
+
 ### Linux con TUN
 
 - Crear la interfaz con `/dev/net/tun` (crate `tun` o ioctl `TUNSETIFF` con `IFF_TUN | IFF_NO_PI`), `ip addr add` y `ip link set dev exitlag0 mtu 1380 up`.
@@ -209,7 +216,7 @@ Los paquetes de juego suelen ser pequeños, así que el umbral de 512 B cubre ca
 
 ### games.toml y descubrimiento de destinos
 
-Solo CS2 tiene prefijos verificables: Valve publica la lista de relays de Steam Datagram Relay. Riot y Ubisoft no publican las IP de sus servidores de partida, y los prefijos propios de Riot (AS6507) no garantizan ser los de los servidores de Valorant, que en buena parte se han alojado en AWS. Por eso Valorant y R6S empiezan con la lista vacía y se rellenan observando una partida real.
+Solo CS2 tiene prefijos verificables: Valve publica la lista de relays de Steam Datagram Relay. Riot y Ubisoft no publican las IP de sus servidores de partida. Los prefijos propios de Riot (AS6507) no garantizan ser los de los servidores de Valorant, que en buena parte se han alojado en AWS. Por eso Valorant empieza con la lista vacía y se rellena observando una partida real. R6S usa los rangos oficiales de Azure West Europe y North Europe, donde PlayFab aloja sus servidores; las fuentes están en `configs/games.toml`. El ejemplo siguiente es el diseño original: el fichero vigente es `configs/games.toml`.
 
 ```toml
 # configs/games.toml

@@ -5,9 +5,10 @@
 //! permitidos con un socket NAT estable por flujo interior (sesión, origen y destino).
 
 pub mod allowlist;
-pub mod ippkt;
 pub mod server;
 
+/// Paquete IPv4/UDP interior (compartido con el cliente en `exitlag-proto`).
+pub use exitlag_proto::ippkt;
 pub use server::{Relay, RelayConfig, RelayStats};
 
 /// Lee una PSK hexadecimal de un fichero (se ignoran espacios y saltos de línea).

@@ -11,6 +11,9 @@
 configs/*.local.toml
 .env
 
+# Resultados de bench-r6s.bat
+bench-r6s-*.json
+
 # Sistemas operativos
 .DS_Store
 Thumbs.db

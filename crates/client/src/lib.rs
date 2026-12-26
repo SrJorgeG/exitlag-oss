@@ -1,20 +1,28 @@
 //! Cliente de ExitLag OSS.
 //!
-//! Módulos:
-//!
-//! - [`config`]: carga y validación de `configs/games.toml`.
-//! - [`probe`]: sondas `PROBE` cifradas hacia el relay y cálculo de RTT, jitter
-//!   RFC 3550 y pérdida.
-//! - [`tun`]: abstracción [`tun::TunnelDevice`] preparada para Linux (`/dev/net/tun`)
-//!   y Windows (Wintun). Abrir el dispositivo real requiere privilegios, pero
-//!   compilar y ejecutar los tests no.
-//!
-//! El bucle de datos de una ruta (leer del TUN, cifrar `DATA`, enviar al relay y
-//! escribir la bajada en el TUN) se completa en el resto de la Fase 1.
+//! - [`up`]: sesión de juego completa (interfaz, rutas, bucle de datos y limpieza).
+//! - [`engine`]: bucle de datos; [`session`]: sesión v0.1 con el relay.
+//! - [`packet`]: clasificación de lo capturado; [`passthrough`]: salida por la
+//!   conexión normal de lo que no es del juego; [`egress`]: sockets atados a ella.
+//! - [`tun`]: interfaz TUN o Wintun; [`netcfg`]: IP, MTU y rutas; [`cidr`]: prefijos.
+//! - [`probe`] y [`bench`]: medidas hacia el relay y comparación directo/relay;
+//!   [`bench_json`]: exportación de esa comparación.
+//! - [`config`]: `games.toml`; [`discover`]: destinos UDP de una captura de texto.
 
+pub mod bench;
+pub mod bench_json;
+pub mod cidr;
 pub mod config;
+pub mod discover;
+pub mod egress;
+pub mod engine;
+pub mod netcfg;
+pub mod packet;
+pub mod passthrough;
 pub mod probe;
+pub mod session;
 pub mod tun;
+pub mod up;
 
 /// Microsegundos de un reloj monotónico del proceso.
 pub fn monotonic_us() -> u64 {

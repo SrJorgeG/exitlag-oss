@@ -44,7 +44,8 @@ pub enum InnerError {
     BadLength,
 }
 
-fn checksum(data: &[u8]) -> u16 {
+/// Checksum de Internet (RFC 1071). Sobre datos que ya lo incluyen da 0.
+pub fn checksum(data: &[u8]) -> u16 {
     let mut sum: u32 = 0;
     let mut chunks = data.chunks_exact(2);
     for c in &mut chunks {
@@ -57,6 +58,19 @@ fn checksum(data: &[u8]) -> u16 {
         sum = (sum & 0xffff) + (sum >> 16);
     }
     !(sum as u16)
+}
+
+/// Checksum de un segmento TCP o UDP con su pseudo-cabecera IPv4. Con el campo a
+/// cero da el valor que hay que escribir; con el campo relleno da 0 si es correcto.
+pub fn transport_checksum(src: Ipv4Addr, dst: Ipv4Addr, protocol: u8, segment: &[u8]) -> u16 {
+    let mut pseudo = Vec::with_capacity(12 + segment.len());
+    pseudo.extend_from_slice(&src.octets());
+    pseudo.extend_from_slice(&dst.octets());
+    pseudo.push(0);
+    pseudo.push(protocol);
+    pseudo.extend_from_slice(&(segment.len() as u16).to_be_bytes());
+    pseudo.extend_from_slice(segment);
+    checksum(&pseudo)
 }
 
 /// Interpreta un paquete IPv4/UDP.
@@ -125,15 +139,7 @@ pub fn build_ipv4_udp(
     pkt[u + 4..u + 6].copy_from_slice(&(udp_len as u16).to_be_bytes());
     pkt[u + 8..].copy_from_slice(payload);
 
-    // Checksum UDP sobre la pseudo-cabecera.
-    let mut pseudo = Vec::with_capacity(12 + udp_len + 1);
-    pseudo.extend_from_slice(&src.octets());
-    pseudo.extend_from_slice(&dst.octets());
-    pseudo.push(0);
-    pseudo.push(PROTO_UDP);
-    pseudo.extend_from_slice(&(udp_len as u16).to_be_bytes());
-    pseudo.extend_from_slice(&pkt[u..]);
-    let mut ck = checksum(&pseudo);
+    let mut ck = transport_checksum(src, dst, PROTO_UDP, &pkt[u..]);
     if ck == 0 {
         ck = 0xffff;
     }
