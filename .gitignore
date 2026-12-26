@@ -22,3 +22,10 @@ desktop.ini
 *.swp
 *.swo
 *~
+
+# Datos de investigación locales (no versionar)
+research/
+
+# Configuraciones de cliente WireGuard (contienen claves privadas)
+*.conf
+!infra/oracle-wireguard/99-exitlag-relay.conf
