@@ -28,4 +28,4 @@ research/
 
 # Configuraciones de cliente WireGuard (contienen claves privadas)
 *.conf
-!infra/**/*.conf
+!infra/oracle-wireguard/99-exitlag-relay.conf

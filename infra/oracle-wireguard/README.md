@@ -44,8 +44,8 @@ sudo ./setup-relay.sh
 1. detecta la interfaz pública por defecto (`--iface` para forzarla);
 2. instala `wireguard` e `iptables-persistent` si faltan;
 3. instala `99-exitlag-relay.conf` en `/etc/sysctl.d/` y lo aplica;
-4. genera la clave del servidor en `/etc/wireguard/server.key` (modo 600) solo si no existe;
-5. crea `/etc/wireguard/wg0.conf` con `Address = 10.88.0.1/24`, `ListenPort = 51820` y `MTU = 1380`; si ya existe, conserva los peers;
+4. genera la clave del servidor en `/etc/wireguard/server.key` (modo 600) solo si no existe; si falta pero hay un `wg0.conf` previo, reutiliza su `PrivateKey`;
+5. crea `/etc/wireguard/wg0.conf` con `Address = 10.88.0.1/24`, `ListenPort = 51820` y `MTU = 1380`; si ya existe, conserva los peers y el resto de directivas de `[Interface]` (`PostUp`, `Table`…) y, si algo cambia, guarda la versión anterior en `wg0.conf.bak` (modo 600);
 6. inserta en iptables, **justo antes de la regla REJECT** de Oracle y sin tocar SSH:
    - `INPUT -p udp --dport 51820:51825 -j ACCEPT`
    - `FORWARD -i wg0 -j ACCEPT` y `FORWARD -o wg0 -j ACCEPT`
@@ -54,6 +54,10 @@ sudo ./setup-relay.sh
 8. activa `wg-quick@wg0` (si ya estaba activo, recarga con `wg syncconf` sin cortar túneles).
 
 Opciones: `--subnet`, `--port`, `--mtu`, `--iface`, `--skip-install`.
+
+- `--port` solo admite `51820-51825`, el rango que se abre en iptables y en la Security List.
+- Los valores se guardan en `/etc/wireguard/exitlag-relay.env` y se reutilizan al reejecutar el script. Precedencia: opción > variable de entorno (`WG_SUBNET`, `WG_PORT`, `WG_MTU`, `WG_IFACE`) > valor guardado > valor por defecto.
+- Si cambias el puerto, repite `add-peer.sh` con `--endpoint <IP_PUBLICA_VM>:<puerto>` para cada cliente y vuelve a entregar su `.conf`.
 
 Comprobar:
 
@@ -73,10 +77,16 @@ sudo ./add-peer.sh jorge-madrid 10.88.0.2/32 --endpoint <IP_PUBLICA_VM>:51820
 sudo ./add-peer.sh colega-argentina 10.88.0.3/32 --endpoint <IP_PUBLICA_VM>:51820
 ```
 
-- Las configuraciones quedan en `/etc/wireguard/clients/<nombre>.conf` (directorio 700, ficheros 600), junto con la clave privada del cliente.
+- Las configuraciones quedan en `/etc/wireguard/clients/<nombre>.conf` (directorio 700, ficheros 600), junto con la clave privada del cliente. Con `--out-dir`, si el directorio ya existe no se cambian sus permisos: solo se avisa si otros usuarios pueden acceder a él.
 - El endpoint se recuerda en `/etc/wireguard/clients/.endpoint`, así que en las siguientes altas se puede omitir `--endpoint`.
 - El script **no imprime claves privadas**. `--print-config` muestra el `.conf` completo (con la clave privada) solo si se pide expresamente.
-- Para recuperar un `.conf`: `sudo cat /etc/wireguard/clients/jorge-madrid.conf` en una terminal privada, o `scp`. Entrégalo por un canal privado, nunca por el repositorio.
+- Para recuperar un `.conf`, `scp` directo no sirve: el usuario `ubuntu` no puede leer `/etc/wireguard/clients`. Desde tu equipo (Linux, macOS o WSL) y **fuera del repositorio**:
+
+  ```bash
+  (umask 077; ssh ubuntu@<IP_PUBLICA_VM> 'sudo cat /etc/wireguard/clients/jorge-madrid.conf' > ~/jorge-madrid.conf)
+  ```
+
+  Entrégalo por un canal privado, nunca por el repositorio.
 - Volver a ejecutar `add-peer.sh` con el mismo nombre reutiliza sus claves; si se cambia la IP, se actualiza el peer sin duplicarlo.
 
 En Windows, instala [WireGuard](https://www.wireguard.com/install/), importa el `.conf` y activa el túnel.
@@ -84,15 +94,20 @@ En Windows, instala [WireGuard](https://www.wireguard.com/install/), importa el 
 ## 4. Medir
 
 ```powershell
-# Windows (PowerShell), primero SIN túnel y luego CON el túnel activo
+# Windows (PowerShell), SIN túnel: ruta directa hasta el relay (requiere abrir ICMP, ver abajo)
 ping -n 100 <IP_PUBLICA_VM>
-ping -n 100 10.88.0.1
 tracert -d <IP_PUBLICA_VM>
+
+# CON el túnel activo: latencia hasta el relay a través de WireGuard
+ping -n 100 10.88.0.1
 ```
+
+- Con el túnel activo no uses el ping a la IP pública: con `AllowedIPs = 0.0.0.0/0` entra por el propio túnel y no mide la ruta directa.
+- La Security List por defecto de Oracle no deja pasar ICMP echo, así que sin túnel el ping a la IP pública no responde. Para la línea base, usa el ping que muestra el juego sin túnel o añade una Ingress Rule de **ICMP tipo 8**.
 
 Anota ping medio, jitter y pérdida, y el ping que muestra cada juego en partida.
 
 ## Seguridad
 
 - Ninguna clave privada ni `.conf` de cliente debe entrar en git. Las claves viven solo en `/etc/wireguard` de la VM.
-- `AllowedIPs = 0.0.0.0/0` en el cliente enruta todo su tráfico por el relay durante la prueba.
+- `AllowedIPs = 0.0.0.0/0` en el cliente enruta todo su tráfico **IPv4** por el relay durante la prueba. IPv6 no va por el túnel: según el cliente, sale directamente por la conexión normal o queda bloqueado.

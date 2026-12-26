@@ -7,7 +7,10 @@
 #   sudo ./setup-relay.sh [--subnet 10.88.0.0/24] [--port 51820] [--mtu 1380]
 #                        [--iface IFACE] [--skip-install]
 #
+# --port debe estar entre 51820 y 51825 (el rango que se abre en el firewall).
 # Variables de entorno equivalentes: WG_SUBNET, WG_PORT, WG_MTU, WG_IFACE.
+# Precedencia: opción > variable de entorno > valor guardado en la ejecución
+# anterior (/etc/wireguard/exitlag-relay.env) > valor por defecto.
 #
 # No genera configuraciones de cliente: usa add-peer.sh para añadir a Jorge
 # y al colega. Las claves privadas se quedan en /etc/wireguard (modo 600).
@@ -16,14 +19,23 @@ set -euo pipefail
 
 WG_DIR=/etc/wireguard
 WG_CONF="$WG_DIR/wg0.conf"
+ENV_FILE="$WG_DIR/exitlag-relay.env"
 SYSCTL_SRC_NAME=99-exitlag-relay.conf
 SYSCTL_DST=/etc/sysctl.d/99-exitlag-relay.conf
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 
-SUBNET="${WG_SUBNET:-10.88.0.0/24}"
-PORT="${WG_PORT:-51820}"
-MTU="${WG_MTU:-1380}"
-IFACE="${WG_IFACE:-}"
+# Valor guardado por una ejecución anterior, o vacío si no hay.
+saved() {
+  if [[ -r "$ENV_FILE" ]]; then sed -n "s/^$1=//p" "$ENV_FILE"; fi
+}
+
+SUBNET="${WG_SUBNET:-$(saved WG_SUBNET)}"
+SUBNET="${SUBNET:-10.88.0.0/24}"
+PORT="${WG_PORT:-$(saved WG_PORT)}"
+PORT="${PORT:-51820}"
+MTU="${WG_MTU:-$(saved WG_MTU)}"
+MTU="${MTU:-1380}"
+IFACE="${WG_IFACE:-$(saved WG_IFACE)}"
 SKIP_INSTALL=0
 # Rango UDP que se abre en INPUT (coincide con la regla Ingress 51820-51825 de la Security List).
 UDP_RANGE_START=51820
@@ -33,7 +45,7 @@ log()  { printf '[setup-relay] %s\n' "$*"; }
 die()  { printf '[setup-relay] ERROR: %s\n' "$*" >&2; exit 1; }
 
 usage() {
-  sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 while [[ $# -gt 0 ]]; do
@@ -49,9 +61,12 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ $EUID -eq 0 ]] || die "ejecuta el script como root: sudo $0"
-[[ "$SUBNET" =~ ^([0-9]{1,3}\.){3}0/24$ ]] || die "--subnet debe ser una red /24 terminada en .0 (p. ej. 10.88.0.0/24)"
-[[ "$PORT" =~ ^[0-9]+$ ]] && (( PORT >= 1 && PORT <= 65535 )) || die "--port inválido: $PORT"
-[[ "$MTU" =~ ^[0-9]+$ ]] && (( MTU >= 1280 && MTU <= 1420 )) || die "--mtu debe estar entre 1280 y 1420"
+# Octeto 0-255 sin ceros a la izquierda (bash los interpretaría en octal).
+OCTET='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
+[[ "$SUBNET" =~ ^($OCTET\.){3}0/24$ ]] || die "--subnet debe ser una red /24 válida terminada en .0 (p. ej. 10.88.0.0/24)"
+[[ "$PORT" =~ ^[1-9][0-9]{0,4}$ ]] && (( PORT >= UDP_RANGE_START && PORT <= UDP_RANGE_END )) \
+  || die "--port debe estar entre $UDP_RANGE_START y $UDP_RANGE_END (rango abierto en el firewall): $PORT"
+[[ "$MTU" =~ ^[1-9][0-9]{0,4}$ ]] && (( MTU >= 1280 && MTU <= 1420 )) || die "--mtu debe estar entre 1280 y 1420"
 
 SERVER_ADDR="${SUBNET%0/24}1/24"
 
@@ -100,15 +115,28 @@ sysctl -q -p "$SYSCTL_DST"
 log "sysctl aplicado desde $SYSCTL_DST (ip_forward=$(sysctl -n net.ipv4.ip_forward), qdisc=$(sysctl -n net.core.default_qdisc), cc=$(sysctl -n net.ipv4.tcp_congestion_control))"
 
 # ---------------------------------------------------------------------------
-# 4. Claves del servidor (solo si no existen)
+# 4. Claves del servidor (solo si no existen). Si falta server.key pero hay un
+#    wg0.conf previo (despliegue manual), se reutiliza su PrivateKey: una clave
+#    nueva dejaría fuera a los clientes existentes.
 # ---------------------------------------------------------------------------
 umask 077
 install -d -m 0700 "$WG_DIR"
 if [[ -s "$WG_DIR/server.key" ]]; then
   log "Clave del servidor ya existe; se conserva"
 else
-  wg genkey > "$WG_DIR/server.key"
-  log "Clave del servidor generada"
+  conf_key=""
+  if [[ -f "$WG_CONF" ]]; then
+    conf_key=$(awk 'tolower($0) ~ /^[[:space:]]*privatekey[[:space:]]*=/ {
+      sub(/^[^=]*=[[:space:]]*/, ""); sub(/[[:space:]]*(#.*)?$/, ""); print; exit }' "$WG_CONF")
+  fi
+  if [[ -n "$conf_key" ]]; then
+    wg pubkey <<< "$conf_key" >/dev/null || die "la PrivateKey de $WG_CONF no es válida; revísala antes de continuar"
+    printf '%s\n' "$conf_key" > "$WG_DIR/server.key"
+    log "Clave del servidor recuperada de wg0.conf"
+  else
+    wg genkey > "$WG_DIR/server.key"
+    log "Clave del servidor generada"
+  fi
 fi
 chmod 600 "$WG_DIR/server.key"
 wg pubkey < "$WG_DIR/server.key" > "$WG_DIR/server.pub"
@@ -117,9 +145,10 @@ chmod 644 "$WG_DIR/server.pub"
 # ---------------------------------------------------------------------------
 # 5. wg0.conf
 #    - Si no existe, se crea la sección [Interface].
-#    - Si existe, se conservan los peers y solo se actualiza la sección
-#      [Interface] (Address, ListenPort, MTU, PrivateKey), para que un cambio
-#      de parámetros no borre a los clientes dados de alta.
+#    - Si existe, se conservan los peers y las demás directivas de [Interface]
+#      (PostUp, Table...); solo se actualizan Address, ListenPort, MTU y
+#      PrivateKey, para que un cambio de parámetros no borre a los clientes
+#      dados de alta. La versión anterior queda en wg0.conf.bak si hay cambios.
 # ---------------------------------------------------------------------------
 write_interface_section() {
   cat <<EOF
@@ -136,11 +165,20 @@ trap 'rm -f "$tmp_conf"' EXIT
 if [[ -f "$WG_CONF" ]]; then
   {
     write_interface_section
+    # Lo que hay antes del primer [Peer], salvo lo que ya escribe la función anterior.
+    awk '/^[[:space:]]*\[Peer\]/ { exit }
+      /^[[:space:]]*(\[Interface\].*)?$/ { next }
+      tolower($0) ~ /^[[:space:]]*(address|listenport|mtu|privatekey)[[:space:]]*=/ { next }
+      { print }' "$WG_CONF"
     # Todo lo que hay desde el primer [Peer] en adelante se conserva tal cual.
     echo
     awk 'BEGIN { p = 0 } /^[[:space:]]*\[Peer\]/ { p = 1 } p { print }' "$WG_CONF"
   } > "$tmp_conf"
   log "wg0.conf ya existe; se conservan los peers"
+  if ! cmp -s "$tmp_conf" "$WG_CONF"; then
+    install -m 0600 "$WG_CONF" "$WG_CONF.bak"
+    log "Copia de la configuración anterior en $WG_CONF.bak"
+  fi
 else
   write_interface_section > "$tmp_conf"
   log "wg0.conf creado"
@@ -149,15 +187,15 @@ chmod 600 "$tmp_conf"
 mv -f "$tmp_conf" "$WG_CONF"
 trap - EXIT
 
-# Guarda la subred y la interfaz para que add-peer.sh las reutilice.
-cat > "$WG_DIR/exitlag-relay.env" <<EOF
-# Generado por setup-relay.sh. Lo lee add-peer.sh.
+# Guarda los parámetros para add-peer.sh y para las próximas ejecuciones de este script.
+cat > "$ENV_FILE" <<EOF
+# Generado por setup-relay.sh. Lo leen setup-relay.sh y add-peer.sh.
 WG_SUBNET=$SUBNET
 WG_PORT=$PORT
 WG_MTU=$MTU
 WG_IFACE=$IFACE
 EOF
-chmod 600 "$WG_DIR/exitlag-relay.env"
+chmod 600 "$ENV_FILE"
 
 # ---------------------------------------------------------------------------
 # 6. iptables
@@ -228,10 +266,13 @@ fi
 # ---------------------------------------------------------------------------
 # 7. Servicio
 # ---------------------------------------------------------------------------
-systemctl enable wg-quick@wg0 >/dev/null 2>&1 || true
+enable_out=$(systemctl enable wg-quick@wg0 2>&1) \
+  || log "AVISO: no se pudo habilitar wg-quick@wg0; wg0 no arrancará tras un reinicio: $enable_out"
 if systemctl is-active --quiet wg-quick@wg0; then
   # Recarga en caliente sin cortar los túneles activos.
-  wg syncconf wg0 <(wg-quick strip wg0)
+  # strip va aparte: dentro de <(...) un fallo pasaría inadvertido y syncconf borraría los peers.
+  stripped=$(wg-quick strip wg0) || die "wg-quick strip wg0 ha fallado; no se recarga wg0"
+  wg syncconf wg0 <(printf '%s\n' "$stripped")
   ip link set dev wg0 mtu "$MTU"
   log "wg0 recargado en caliente"
 else
@@ -242,5 +283,5 @@ fi
 echo
 log "Relay listo. Clave pública del servidor: $(cat "$WG_DIR/server.pub")"
 wg show wg0 listen-port | sed 's/^/[setup-relay] Puerto de escucha: /'
-log "Añade clientes con: sudo ./add-peer.sh <nombre> <10.88.0.x/32> --endpoint <IP_PUBLICA>:$PORT"
+log "Añade clientes con: sudo ./add-peer.sh <nombre> <${SUBNET%0/24}x/32> --endpoint <IP_PUBLICA>:$PORT"
 log "Recuerda abrir UDP $UDP_RANGE_START-$UDP_RANGE_END en la Security List de la VCN de Oracle."
