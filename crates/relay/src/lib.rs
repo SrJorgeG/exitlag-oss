@@ -2,7 +2,7 @@
 //!
 //! Binario `exitlag-relay`: escucha en UDP 51821, autentica con las PSK
 //! configuradas, responde sondas y reenvía el tráfico DATA hacia los destinos
-//! permitidos con un socket NAT estable por `(session_id, dst_ip, dst_port)`.
+//! permitidos con un socket NAT estable por flujo interior (sesión, origen y destino).
 
 pub mod allowlist;
 pub mod ippkt;

@@ -84,18 +84,37 @@ impl PortRange {
     }
 }
 
+// El fichero se comparte con el cliente, así que se declaran también los campos
+// que el relay no usa: con `deny_unknown_fields` cualquier otro es un error.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
 struct GamesFile {
+    defaults: Option<DefaultsEntry>,
     #[serde(default)]
     games: std::collections::BTreeMap<String, GameEntry>,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct DefaultsEntry {
+    tunnel_mtu: Option<u16>,
+    dup_mode: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
 struct GameEntry {
+    name: Option<String>,
+    note: Option<String>,
     #[serde(default)]
     udp_ports: Vec<String>,
     #[serde(default)]
     cidrs: Vec<String>,
+    source: Option<String>,
+    refresh: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -128,6 +147,10 @@ impl AllowList {
             .with_context(|| format!("TOML inválido en {}", path.display()))?;
         let mut rules = Vec::new();
         for (key, g) in file.games {
+            // Un perfil sin puertos no puede significar "todos los puertos".
+            if !g.cidrs.is_empty() && g.udp_ports.is_empty() {
+                bail!("games.{key}: hay cidrs pero falta udp_ports");
+            }
             let cidrs = g
                 .cidrs
                 .iter()
@@ -163,7 +186,7 @@ impl AllowList {
                 }
                 rules.iter().any(|(_, r)| {
                     r.cidrs.iter().any(|c| c.contains(v4))
-                        && (r.ports.is_empty() || r.ports.iter().any(|p| p.contains(port)))
+                        && r.ports.iter().any(|p| p.contains(port))
                 })
             }
         }
@@ -209,5 +232,34 @@ mod tests {
 
         assert!(AllowList::LoopbackOnly.allows("127.0.0.1".parse().unwrap(), 5));
         assert!(!AllowList::LoopbackOnly.allows("1.1.1.1".parse().unwrap(), 5));
+    }
+
+    #[test]
+    fn repo_games_file_is_accepted() {
+        // El perfil real, con todos los campos que usa el cliente.
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../configs/games.toml");
+        let a = AllowList::from_games_file(&path, false).unwrap();
+        assert!(a.allows("155.133.246.10".parse().unwrap(), 27020));
+    }
+
+    #[test]
+    fn games_file_rejects_typos_and_missing_ports() {
+        let path =
+            std::env::temp_dir().join(format!("exitlag-allow-typo-{}.toml", std::process::id()));
+        for bad in [
+            "[games.x]\nudp_port = [\"3074\"]\ncidrs = [\"10.0.0.0/8\"]\n",
+            "[games.x]\nudp_ports = [\"3074\"]\ncidr = [\"10.0.0.0/8\"]\n",
+            "[games.x]\ncidrs = [\"10.0.0.0/8\"]\n",
+            "[games.x]\nudp_ports = []\ncidrs = [\"10.0.0.0/8\"]\n",
+            "[game.x]\nudp_ports = [\"3074\"]\n",
+            "[defaults]\nmtu = 1380\n",
+        ] {
+            std::fs::write(&path, bad).unwrap();
+            assert!(
+                AllowList::from_games_file(&path, false).is_err(),
+                "debería fallar: {bad}"
+            );
+        }
+        std::fs::remove_file(&path).ok();
     }
 }

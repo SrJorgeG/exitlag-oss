@@ -27,8 +27,27 @@ pub use frame::{
 /// Longitud total de la sobrecarga del túnel: cabecera + tag (38 bytes).
 pub const TUNNEL_OVERHEAD: usize = HEADER_LEN + TAG_LEN;
 
-/// Tamaño máximo de un datagrama del túnel en el cable: MTU del túnel.
-pub const MAX_DATAGRAM_LEN: usize = TUNNEL_MTU;
+/// Tamaño máximo del payload en claro de un paquete DATA con la MTU de la spec.
+/// `TUNNEL_MTU` se refiere al paquete IP interior; la sobrecarga va aparte.
+pub const MAX_DATA_PAYLOAD: usize = TUNNEL_MTU;
 
-/// Tamaño máximo del payload en claro de un paquete DATA (paquete IP interior).
-pub const MAX_DATA_PAYLOAD: usize = TUNNEL_MTU - TUNNEL_OVERHEAD;
+/// Tamaño máximo de un datagrama del túnel con la MTU de la spec, sin contar las
+/// cabeceras IP y UDP exteriores.
+pub const MAX_DATAGRAM_LEN: usize = TUNNEL_MTU + TUNNEL_OVERHEAD;
+
+/// Mayor MTU de túnel configurable: la que cabe sin fragmentar en un enlace de
+/// 1500 bytes, descontando IP y UDP exteriores (28 bytes) y la sobrecarga.
+pub const MAX_TUNNEL_MTU: usize = 1500 - 28 - TUNNEL_OVERHEAD;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_match_spec() {
+        assert_eq!(TUNNEL_OVERHEAD, 38);
+        assert_eq!(MAX_DATA_PAYLOAD, 1380);
+        assert_eq!(MAX_DATAGRAM_LEN, 1418);
+        assert_eq!(MAX_TUNNEL_MTU, 1434);
+    }
+}

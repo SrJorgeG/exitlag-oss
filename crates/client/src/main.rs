@@ -41,6 +41,14 @@ struct PskArgs {
 
 impl PskArgs {
     fn load(&self) -> anyhow::Result<Psk> {
+        // Cada una puede venir de la línea de órdenes o del entorno: no se elige
+        // una clave en silencio.
+        if self.psk_file.is_some() && self.psk_hex.is_some() {
+            bail!(
+                "hay dos PSK indicadas: usa solo --psk-file (o EXITLAG_PSK_FILE) \
+                 o solo --psk-hex (o EXITLAG_PSK_HEX)"
+            );
+        }
         if let Some(p) = &self.psk_file {
             let text = std::fs::read_to_string(p)
                 .with_context(|| format!("no se pudo leer la PSK de {}", p.display()))?;
@@ -68,11 +76,11 @@ struct ProbeArgs {
     /// Número de sondas.
     #[arg(long, default_value_t = 20)]
     count: u32,
-    /// Intervalo entre sondas, en milisegundos.
-    #[arg(long, default_value_t = 250)]
+    /// Intervalo entre sondas, en milisegundos (1-60000).
+    #[arg(long, default_value_t = 250, value_parser = clap::value_parser!(u64).range(1..=60_000))]
     interval_ms: u64,
-    /// Espera máxima del PROBE_ACK de cada sonda, en milisegundos.
-    #[arg(long, default_value_t = 1000)]
+    /// Espera máxima del PROBE_ACK de cada sonda, en milisegundos (1-60000).
+    #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u64).range(1..=60_000))]
     timeout_ms: u64,
     /// Ruta (path_id) de las sondas.
     #[arg(long, default_value_t = 0)]
@@ -133,9 +141,6 @@ fn check_config(args: &CheckConfigArgs) -> anyhow::Result<()> {
 
 async fn probe(args: ProbeArgs) -> anyhow::Result<()> {
     let psk = args.psk.load()?;
-    if args.interval_ms == 0 {
-        bail!("--interval-ms debe ser mayor que 0");
-    }
     let mut opts = ProbeOptions::new(args.relay, psk);
     opts.count = args.count;
     opts.interval = Duration::from_millis(args.interval_ms);
@@ -229,5 +234,36 @@ async fn main() -> anyhow::Result<()> {
         Command::Probe(a) => probe(a).await,
         Command::Run(a) => run(a),
         Command::CheckConfig(a) => check_config(&a),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_psk_sources_are_an_error() {
+        let hex = "ab".repeat(32);
+        let args = |file: Option<&str>, hex: Option<&str>| PskArgs {
+            psk_file: file.map(PathBuf::from),
+            psk_hex: hex.map(String::from),
+        };
+        let err = args(Some("/no/existe"), Some(&hex)).load().unwrap_err();
+        assert!(err.to_string().contains("dos PSK"), "{err}");
+        assert!(args(None, Some(&hex)).load().is_ok());
+        assert!(args(None, None).load().is_err());
+    }
+
+    #[test]
+    fn probe_times_are_bounded() {
+        let parse = |flag: &str, value: &str| {
+            let relay = ["exitlag-client", "probe", "--relay", "127.0.0.1:1"];
+            Cli::try_parse_from(relay.into_iter().chain([flag, value]))
+        };
+        for flag in ["--interval-ms", "--timeout-ms"] {
+            assert!(parse(flag, "60000").is_ok());
+            assert!(parse(flag, "0").is_err());
+            assert!(parse(flag, "18446744073709551615").is_err());
+        }
     }
 }

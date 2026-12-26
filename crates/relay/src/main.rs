@@ -47,6 +47,14 @@ struct Args {
     /// Segundos sin tráfico tras los que caduca una sesión.
     #[arg(long, default_value_t = 180)]
     session_timeout: u64,
+
+    /// Máximo de sesiones simultáneas.
+    #[arg(long, default_value_t = 256)]
+    max_sessions: usize,
+
+    /// Máximo de flujos NAT (sockets) por sesión.
+    #[arg(long, default_value_t = 64)]
+    max_flows_per_session: usize,
 }
 
 #[tokio::main]
@@ -93,6 +101,8 @@ async fn main() -> anyhow::Result<()> {
     let mut config = RelayConfig::new(args.listen, psks, allow);
     config.nat_timeout = Duration::from_secs(args.nat_timeout);
     config.session_timeout = Duration::from_secs(args.session_timeout);
+    config.max_sessions = args.max_sessions;
+    config.max_flows_per_session = args.max_flows_per_session;
 
     let relay = Arc::new(Relay::bind(config).await?);
     info!(listen = %relay.local_addr()?, "exitlag-relay escuchando");

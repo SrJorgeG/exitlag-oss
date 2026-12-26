@@ -131,3 +131,14 @@ async fn unreachable_relay_finishes_within_timeout() {
     assert_eq!(report.received, 0);
     assert!(started.elapsed() < Duration::from_secs(3));
 }
+
+#[tokio::test]
+async fn extreme_durations_are_an_error_not_a_panic() {
+    let relay: SocketAddr = "127.0.0.1:9".parse().unwrap();
+    let mut o = fast(relay, psk(), u32::MAX);
+    o.interval = Duration::MAX;
+    assert!(run_probes(&o).await.is_err());
+    let mut o = fast(relay, psk(), 1);
+    o.timeout = Duration::MAX;
+    assert!(run_probes(&o).await.is_err());
+}

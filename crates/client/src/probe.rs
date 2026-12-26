@@ -15,10 +15,13 @@ use exitlag_proto::frame::{Flags, Header, PacketType, Probe, ProbeAck};
 use exitlag_proto::stats::{loss_percent, PathStats};
 use exitlag_proto::Psk;
 use tokio::net::UdpSocket;
-use tokio::time::{timeout_at, Instant};
-use tracing::debug;
+use tokio::time::Instant;
+use tracing::{debug, warn};
 
 use crate::monotonic_us;
+
+/// Espera entre errores de recepción consecutivos, para no girar en vacío.
+const RECV_ERROR_DELAY: Duration = Duration::from_millis(10);
 
 /// Parámetros de una tanda de sondas.
 #[derive(Debug, Clone)]
@@ -105,7 +108,12 @@ pub async fn run_probes(opts: &ProbeOptions) -> anyhow::Result<ProbeReport> {
     let start = Instant::now();
     let mut next_send = start;
     // Tras la última sonda se espera su timeout completo.
-    let deadline = start + opts.interval * opts.count.saturating_sub(1) + opts.timeout;
+    let deadline = opts
+        .interval
+        .checked_mul(opts.count.saturating_sub(1))
+        .and_then(|d| start.checked_add(d)?.checked_add(opts.timeout))
+        .context("intervalo o espera de las sondas demasiado grandes")?;
+    let mut recv_errors = 0u32;
 
     loop {
         let now = Instant::now();
@@ -135,7 +143,11 @@ pub async fn run_probes(opts: &ProbeOptions) -> anyhow::Result<ProbeReport> {
                 );
                 let payload = Probe { probe_id, seq_echo_max: 0 }.encode();
                 let dg = seal(&opts.psk, &header, &payload).context("no se pudo cifrar la sonda")?;
-                sock.send(&dg).await.context("no se pudo enviar la sonda")?;
+                // Sin ruta, interfaz caída o ICMP pendiente de una sonda anterior:
+                // esta sonda cuenta como perdida y la tanda sigue.
+                if let Err(e) = sock.send(&dg).await {
+                    warn!(probe_id, error = %e, "no se pudo enviar la sonda");
+                }
                 pending.insert(probe_id, Pending { sent_at: Instant::now(), acked: false });
                 sent += 1;
                 next_send += opts.interval;
@@ -143,11 +155,19 @@ pub async fn run_probes(opts: &ProbeOptions) -> anyhow::Result<ProbeReport> {
             r = sock.recv(&mut buf) => {
                 let n = match r {
                     Ok(n) => n,
-                    // En loopback un puerto cerrado devuelve ICMP y el socket
-                    // conectado informa ECONNREFUSED: cuenta como sonda perdida.
-                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => continue,
-                    Err(e) => return Err(e).context("error recibiendo del relay"),
+                    // El socket conectado informa aquí de los ICMP recibidos (puerto
+                    // cerrado, host inalcanzable...). La sonda queda como perdida y
+                    // el plazo de la tanda acota el bucle.
+                    Err(e) => {
+                        debug!(error = %e, "error recibiendo del relay");
+                        recv_errors = recv_errors.saturating_add(1);
+                        if recv_errors > 1 {
+                            tokio::time::sleep(RECV_ERROR_DELAY).await;
+                        }
+                        continue;
+                    }
                 };
+                recv_errors = 0;
                 let recv_us = monotonic_us();
                 let Ok(opened) = open(&opts.psk, &buf[..n]) else {
                     debug!("datagrama no autenticado descartado");
@@ -179,40 +199,6 @@ pub async fn run_probes(opts: &ProbeOptions) -> anyhow::Result<ProbeReport> {
                 break;
             }
         }
-    }
-    // Espera residual: si aún quedan sondas sin enviar no debería pasar, pero
-    // garantizamos que el plazo de la última se respeta.
-    if sent > 0 && received < sent {
-        let _ = timeout_at(deadline, async {
-            loop {
-                let Ok(n) = sock.recv(&mut buf).await else {
-                    break;
-                };
-                let recv_us = monotonic_us();
-                let Ok(opened) = open(&opts.psk, &buf[..n]) else {
-                    continue;
-                };
-                if opened.header.packet_type != PacketType::ProbeAck
-                    || opened.header.session_id != session_id
-                {
-                    continue;
-                }
-                let Ok(ack) = ProbeAck::decode(&opened.payload) else {
-                    continue;
-                };
-                if let Some(p) = pending.get_mut(&ack.probe_id) {
-                    if !p.acked {
-                        p.acked = true;
-                        received += 1;
-                        stats.add_rtt_sample(recv_us.saturating_sub(ack.t1_echo));
-                    }
-                }
-                if received >= sent {
-                    break;
-                }
-            }
-        })
-        .await;
     }
 
     Ok(ProbeReport {

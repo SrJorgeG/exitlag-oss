@@ -9,6 +9,7 @@ use std::net::Ipv4Addr;
 use std::path::Path;
 
 use anyhow::{bail, Context};
+use exitlag_proto::MAX_TUNNEL_MTU;
 use serde::Deserialize;
 
 /// Fichero `games.toml` ya validado.
@@ -141,9 +142,11 @@ impl GamesConfig {
 
     /// Valida MTU, modo de duplicación, puertos y prefijos.
     pub fn validate(&self) -> anyhow::Result<()> {
-        if !(576..=1500).contains(&self.defaults.tunnel_mtu) {
+        // Con más de MAX_TUNNEL_MTU los datagramas se fragmentarían en un enlace de
+        // 1500 bytes, y el relay los descarta.
+        if !(576..=MAX_TUNNEL_MTU).contains(&usize::from(self.defaults.tunnel_mtu)) {
             bail!(
-                "defaults.tunnel_mtu fuera de rango (576-1500): {}",
+                "defaults.tunnel_mtu fuera de rango (576-{MAX_TUNNEL_MTU}): {}",
                 self.defaults.tunnel_mtu
             );
         }
@@ -222,6 +225,13 @@ cidr = []
         for b in bad {
             assert!(GamesConfig::parse(b).is_err(), "debería fallar: {b}");
         }
+    }
+
+    #[test]
+    fn mtu_limit_avoids_fragmentation() {
+        let with_mtu = |mtu: u16| format!("[defaults]\ntunnel_mtu = {mtu}\n[games.x]\n");
+        assert!(GamesConfig::parse(&with_mtu(1434)).is_ok());
+        assert!(GamesConfig::parse(&with_mtu(1435)).is_err());
     }
 
     #[test]
