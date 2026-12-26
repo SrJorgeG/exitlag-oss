@@ -1,0 +1,49 @@
+# configs/games.toml
+# Perfiles de destino que el cliente enruta por el túnel.
+# Solo CS2 lleva prefijos, y son reales: salen de la configuración pública de
+# Steam Datagram Relay para CS2 (appid 730), revisión 1797464577, consultada el 26-12-2026:
+# https://api.steampowered.com/ISteamApps/GetSDRConfig/v1/?appid=730
+# Valorant y R6S no publican los prefijos de sus servidores de partida, así que
+# sus listas empiezan vacías y se rellenan con el modo descubrimiento.
+
+[defaults]
+tunnel_mtu = 1380
+dup_mode = "selective"      # off | selective | always
+
+[games.cs2]
+name = "Counter-Strike 2"
+note = "El cliente habla con los relays SDR de Valve, no directamente con el servidor de partida."
+udp_ports = ["27015-27140"]
+cidrs = [
+  # Relays SDR en Europa
+  "155.133.246.0/24", # Madrid
+  "155.133.226.0/24", # Frankfurt
+  "162.254.197.0/24", # Frankfurt
+  "89.222.108.0/24",  # Frankfurt (Datapacket)
+  "155.133.248.0/24", # Ámsterdam
+  "185.25.182.0/24",  # París
+  "162.254.196.0/24", # Londres
+  "146.66.155.0/24",  # Viena
+  "155.133.230.0/24", # Varsovia
+  "162.254.198.0/24", # Estocolmo (Kista)
+  "155.133.252.0/24", # Estocolmo (Bromma)
+  # Relays SDR en Sudamérica (por si la partida cae allí)
+  "155.133.255.0/24", # Buenos Aires
+  "155.133.227.0/24", # São Paulo
+  "155.133.249.0/24", # Santiago
+  "155.133.244.0/24", # Lima
+]
+source = "sdr-api"
+refresh = "al arrancar el cliente, si hay red"
+
+[games.valorant]
+name = "Valorant"
+udp_ports = ["7000-8000", "8180-8181"]   # puertos del cliente publicados por Riot Support
+cidrs = []                               # se rellena con 'exitlag discover'
+source = "discover"
+
+[games.r6s]
+name = "Rainbow Six Siege"
+udp_ports = ["3074", "6015", "10000-10099"]  # atribuidos a Ubisoft Support; confirmar en partida
+cidrs = []                                   # se rellena con 'exitlag discover'
+source = "discover"

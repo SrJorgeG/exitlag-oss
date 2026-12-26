@@ -1,0 +1,21 @@
+[package]
+name = "exitlag-relay"
+description = "Relay de egreso de ExitLag OSS (rol egress, UDP 51821) para Oracle Cloud."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "exitlag-relay"
+path = "src/main.rs"
+
+[dependencies]
+exitlag-proto = { workspace = true }
+tokio = { workspace = true }
+clap = { workspace = true }
+serde = { workspace = true }
+toml = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+anyhow = { workspace = true }

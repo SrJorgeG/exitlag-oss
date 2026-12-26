@@ -1,0 +1,12 @@
+[package]
+name = "exitlag-proto"
+description = "Protocolo UDP v0.1 de ExitLag OSS: framing, ChaCha20-Poly1305, deduplicación y telemetría. Sin E/S."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+bytes = { workspace = true }
+chacha20poly1305 = { workspace = true }
+hex = { workspace = true }
