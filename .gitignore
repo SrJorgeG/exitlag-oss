@@ -1,0 +1,24 @@
+# Rust
+/target/
+**/target/
+# Cargo.lock se versiona porque el workspace produce binarios (cliente y relay).
+# Descomentar solo si el proyecto pasa a publicarse como librería:
+# Cargo.lock
+
+# Claves y configuración sensible (PSK, claves WireGuard)
+*.key
+*.psk
+configs/*.local.toml
+.env
+
+# Sistemas operativos
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Editores / IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
