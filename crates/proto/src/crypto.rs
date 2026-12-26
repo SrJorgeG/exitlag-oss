@@ -4,7 +4,7 @@
 //! - Datos asociados (AAD): los 22 bytes de cabecera, así que nadie puede cambiar
 //!   `session_id`, `seq_num`, `path_id`, `hop` ni los flags sin invalidar el tag.
 //! - Nonce de 12 bytes: `session_id` (4) + `seq_num` (4) + `path_id` (1) + sentido (1)
-//!   + `type` (1) + 0 (1). Las copias de un mismo paquete salen por `path_id`
+//!   y `type` (1) + 0 (1). Las copias de un mismo paquete salen por `path_id`
 //!   distintos, y cada sentido lleva su propio contador, así que no se repite
 //!   nonce con la misma clave mientras no se repita el `session_id`.
 

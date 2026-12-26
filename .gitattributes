@@ -1,0 +1,3 @@
+# Los .bat y el README de Windows necesitan finales de línea CRLF.
+*.bat text eol=crlf
+dist/windows/*.txt text eol=crlf

@@ -240,6 +240,16 @@ mod tests {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../configs/games.toml");
         let a = AllowList::from_games_file(&path, false).unwrap();
         assert!(a.allows("155.133.246.10".parse().unwrap(), 27020));
+        // R6S: Azure West Europe y North Europe, puertos de PlayFab.
+        for ip in ["20.101.57.9", "20.31.4.4", "52.169.1.1"] {
+            assert!(a.allows(ip.parse().unwrap(), 30_000), "{ip}");
+            assert!(a.allows(ip.parse().unwrap(), 31_000), "{ip}");
+            assert!(!a.allows(ip.parse().unwrap(), 443), "{ip}");
+        }
+        // Destinos de `exitlag-client bench`, solo en su puerto.
+        assert!(a.allows("20.101.57.9".parse().unwrap(), 123));
+        assert!(a.allows("1.1.1.1".parse().unwrap(), 53));
+        assert!(!a.allows("1.1.1.1".parse().unwrap(), 30_000));
     }
 
     #[test]

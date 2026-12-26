@@ -115,9 +115,9 @@ impl Flags {
 
     /// Codifica los 4 bits de flags.
     pub fn bits(self) -> u8 {
-        (self.dup as u8) * FLAG_DUP
-            | (self.chain as u8) * FLAG_CHAIN
-            | (self.down as u8) * FLAG_DOWN
+        ((self.dup as u8) * FLAG_DUP)
+            | ((self.chain as u8) * FLAG_CHAIN)
+            | ((self.down as u8) * FLAG_DOWN)
     }
 
     fn from_bits(bits: u8) -> Result<Self, FrameError> {

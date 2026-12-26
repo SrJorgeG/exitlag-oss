@@ -6,11 +6,16 @@
 
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context};
 use exitlag_proto::MAX_TUNNEL_MTU;
 use serde::Deserialize;
+
+use crate::cidr::Cidr;
+
+/// Perfil reservado para `bench`: autoriza sus destinos en el relay, no es un juego.
+pub const BENCH_PROFILE: &str = "bench";
 
 /// Fichero `games.toml` ya validado.
 #[derive(Debug, Clone, Deserialize)]
@@ -108,19 +113,90 @@ pub fn parse_port_range(s: &str) -> anyhow::Result<PortRange> {
     Ok(PortRange { start, end })
 }
 
-/// Comprueba que `s` es un CIDR IPv4 válido (`"a.b.c.d/len"`, `len` ≤ 32).
-pub fn validate_cidr(s: &str) -> anyhow::Result<()> {
-    let (ip, len) = s
-        .trim()
-        .split_once('/')
-        .with_context(|| format!("CIDR sin máscara: {s:?}"))?;
-    ip.parse::<Ipv4Addr>()
-        .with_context(|| format!("IP inválida en {s:?}"))?;
-    let prefix: u8 = len
-        .parse()
-        .with_context(|| format!("máscara inválida en {s:?}"))?;
-    if prefix > 32 {
-        bail!("máscara mayor que 32 en {s:?}");
+/// Regla compilada de un perfil: qué paquetes van por el relay.
+#[derive(Debug, Clone, Default)]
+pub struct GameRules {
+    /// Prefijos de destino.
+    pub cidrs: Vec<Cidr>,
+    /// Puertos UDP de destino.
+    pub ports: Vec<PortRange>,
+}
+
+impl GameRules {
+    /// `true` si un datagrama UDP hacia `dst:port` es tráfico del juego.
+    pub fn matches(&self, dst: Ipv4Addr, port: u16) -> bool {
+        self.port_matches(port) && self.cidrs.iter().any(|c| c.contains(dst))
+    }
+
+    /// `true` si el puerto está en alguno de los rangos.
+    pub fn port_matches(&self, port: u16) -> bool {
+        self.ports.iter().any(|r| (r.start..=r.end).contains(&port))
+    }
+}
+
+impl GameProfile {
+    /// Compila puertos y prefijos.
+    pub fn rules(&self) -> anyhow::Result<GameRules> {
+        Ok(GameRules {
+            cidrs: self
+                .cidrs
+                .iter()
+                .map(|c| Cidr::parse(c))
+                .collect::<Result<_, _>>()
+                .context("cidrs")?,
+            ports: self
+                .udp_ports
+                .iter()
+                .map(|p| parse_port_range(p))
+                .collect::<Result<_, _>>()
+                .context("udp_ports")?,
+        })
+    }
+}
+
+/// Busca `games.toml` si no se indica ruta: carpeta actual, carpeta del
+/// ejecutable y `configs/` del repositorio.
+pub fn resolve_config_path(explicit: Option<&Path>) -> anyhow::Result<PathBuf> {
+    if let Some(p) = explicit {
+        return Ok(p.to_path_buf());
+    }
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("games.toml")));
+    [
+        Some("games.toml".into()),
+        exe_dir,
+        Some("configs/games.toml".into()),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|p| p.is_file())
+    .context("no se encuentra games.toml: ponlo junto al ejecutable o usa --config")
+}
+
+/// Rechaza prefijos que dejarían el equipo sin red o que no tienen sentido como
+/// destino de un juego.
+fn check_routable(c: &Cidr) -> anyhow::Result<()> {
+    if c.prefix() < 8 {
+        bail!("{c} es demasiado amplio: capturaría casi todo el tráfico (mínimo /8)");
+    }
+    let reserved = [
+        (Cidr::new(Ipv4Addr::new(0, 0, 0, 0), 8), "red 0.0.0.0/8"),
+        (Cidr::new(Ipv4Addr::new(127, 0, 0, 0), 8), "loopback"),
+        (Cidr::new(Ipv4Addr::new(169, 254, 0, 0), 16), "enlace local"),
+        (
+            Cidr::new(Ipv4Addr::new(224, 0, 0, 0), 3),
+            "multicast o reservado",
+        ),
+        (
+            Cidr::new(crate::tun::TUNNEL_IP, crate::tun::TUNNEL_PREFIX),
+            "la red del túnel",
+        ),
+    ];
+    for (r, why) in reserved {
+        if c.overlaps(&r) {
+            bail!("{c} no se puede enrutar por el túnel: se solapa con {why}");
+        }
     }
     Ok(())
 }
@@ -135,6 +211,8 @@ impl GamesConfig {
 
     /// Interpreta y valida el contenido de un `games.toml`.
     pub fn parse(text: &str) -> anyhow::Result<Self> {
+        // El Bloc de notas puede añadir un BOM al guardar.
+        let text = text.trim_start_matches('\u{feff}');
         let cfg: GamesConfig = toml::from_str(text).context("TOML inválido")?;
         cfg.validate()?;
         Ok(cfg)
@@ -158,11 +236,14 @@ impl GamesConfig {
             bail!("no hay ningún perfil [games.<id>]");
         }
         for (id, g) in &self.games {
-            for p in &g.udp_ports {
-                parse_port_range(p).with_context(|| format!("games.{id}.udp_ports"))?;
+            let rules = g.rules().with_context(|| format!("games.{id}"))?;
+            // Sin puertos no se sabe qué es del juego, y no puede significar "todos".
+            // El relay rechaza el mismo caso.
+            if !rules.cidrs.is_empty() && rules.ports.is_empty() {
+                bail!("games.{id}: hay cidrs pero falta udp_ports");
             }
-            for c in &g.cidrs {
-                validate_cidr(c).with_context(|| format!("games.{id}.cidrs"))?;
+            for c in &rules.cidrs {
+                check_routable(c).with_context(|| format!("games.{id}.cidrs"))?;
             }
         }
         Ok(())
@@ -221,6 +302,14 @@ tunnel_mtu = 1380
             "[games.x]
 cidr = []
 ",
+            // Prefijos sin puertos: no puede significar "todos los puertos".
+            "[games.x]\ncidrs = ['20.0.0.0/16']\n",
+            "[games.x]\ncidrs = ['20.0.0.0/16']\nudp_ports = []\n",
+            // Prefijos que romperían la red.
+            "[games.x]\ncidrs = ['0.0.0.0/0']\nudp_ports = ['1']\n",
+            "[games.x]\ncidrs = ['127.0.0.0/8']\nudp_ports = ['1']\n",
+            "[games.x]\ncidrs = ['10.0.0.0/8']\nudp_ports = ['1']\n",
+            "[games.x]\ncidrs = ['239.0.0.0/8']\nudp_ports = ['1']\n",
         ];
         for b in bad {
             assert!(GamesConfig::parse(b).is_err(), "debería fallar: {b}");
@@ -244,5 +333,29 @@ cidr = []
             }
         );
         assert!(parse_port_range("27015-27140").unwrap().end == 27140);
+    }
+
+    #[test]
+    fn missing_ports_error_is_clear() {
+        let e = GamesConfig::parse("[games.x]\ncidrs = ['20.0.0.0/16']\n").unwrap_err();
+        assert!(format!("{e:#}").contains("games.x: hay cidrs pero falta udp_ports"));
+        // Puertos sin prefijos es válido: perfil pendiente de descubrir.
+        assert!(GamesConfig::parse("\u{feff}[games.x]\nudp_ports = ['1']\n").is_ok());
+    }
+
+    #[test]
+    fn repo_config_covers_r6s_without_touching_web_ports() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../configs/games.toml");
+        let cfg = GamesConfig::load(&path).unwrap();
+        let r6 = cfg.games["r6s"].rules().unwrap();
+        // Azure West Europe y North Europe, rango de puertos de PlayFab.
+        assert!(r6.matches(Ipv4Addr::new(20, 101, 57, 9), 30_000));
+        assert!(r6.matches(Ipv4Addr::new(20, 101, 57, 9), 31_000));
+        assert!(!r6.matches(Ipv4Addr::new(20, 101, 57, 9), 443));
+        assert!(!r6.matches(Ipv4Addr::new(20, 101, 57, 9), 53));
+        assert!(!r6.matches(Ipv4Addr::new(8, 8, 8, 8), 30_000));
+        // El relay de Oracle no puede quedar dentro del túnel.
+        let relay = Ipv4Addr::new(51, 170, 63, 198);
+        assert!(r6.cidrs.iter().all(|c| !c.contains(relay)));
     }
 }

@@ -57,6 +57,15 @@ impl ProbeOptions {
     }
 }
 
+/// Una medida: cuándo salió y cuánto tardó la respuesta.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Sample {
+    /// Momento del envío; `None` si no llegó a enviarse.
+    pub sent_at: Option<Instant>,
+    /// Ida y vuelta en ms; `None` si se perdió o llegó tarde.
+    pub rtt_ms: Option<f64>,
+}
+
 /// Resultado de una tanda de sondas.
 #[derive(Debug, Clone)]
 pub struct ProbeReport {
@@ -68,6 +77,8 @@ pub struct ProbeReport {
     pub received: u32,
     /// Estadísticas de RTT y jitter.
     pub stats: PathStats,
+    /// Todas las sondas, por orden de envío.
+    pub samples: Vec<Sample>,
 }
 
 impl ProbeReport {
@@ -101,6 +112,7 @@ pub async fn run_probes(opts: &ProbeOptions) -> anyhow::Result<ProbeReport> {
     let mut pending: HashMap<u32, Pending> = HashMap::new();
     let mut seen_acks: HashSet<u32> = HashSet::new();
     let mut stats = PathStats::new();
+    let mut samples: Vec<Sample> = Vec::new();
     let mut received = 0u32;
     let mut sent = 0u32;
     let mut buf = vec![0u8; 65_535];
@@ -148,7 +160,9 @@ pub async fn run_probes(opts: &ProbeOptions) -> anyhow::Result<ProbeReport> {
                 if let Err(e) = sock.send(&dg).await {
                     warn!(probe_id, error = %e, "no se pudo enviar la sonda");
                 }
-                pending.insert(probe_id, Pending { sent_at: Instant::now(), acked: false });
+                let sent_at = Instant::now();
+                pending.insert(probe_id, Pending { sent_at, acked: false });
+                samples.push(Sample { sent_at: Some(sent_at), rtt_ms: None });
                 sent += 1;
                 next_send += opts.interval;
             }
@@ -193,7 +207,12 @@ pub async fn run_probes(opts: &ProbeOptions) -> anyhow::Result<ProbeReport> {
                 }
                 p.acked = true;
                 received += 1;
-                stats.add_rtt_sample(recv_us.saturating_sub(ack.t1_echo));
+                let rtt_us = recv_us.saturating_sub(ack.t1_echo);
+                stats.add_rtt_sample(rtt_us);
+                // `probe_id` cuenta desde 0: es la posición en la lista.
+                if let Some(s) = samples.get_mut(ack.probe_id as usize) {
+                    s.rtt_ms = Some(rtt_us as f64 / 1000.0);
+                }
             }
             _ = tokio::time::sleep_until(deadline), if sent >= opts.count => {
                 break;
@@ -206,5 +225,6 @@ pub async fn run_probes(opts: &ProbeOptions) -> anyhow::Result<ProbeReport> {
         sent,
         received,
         stats,
+        samples,
     })
 }

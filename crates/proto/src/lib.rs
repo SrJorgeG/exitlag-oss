@@ -5,6 +5,7 @@
 //! - `frame`: cabecera fija de 22 bytes en big-endian, tipos de paquete y payloads de control.
 //! - `crypto`: ChaCha20-Poly1305 (RFC 8439) con PSK de 32 bytes, nonce determinista y cabecera como AAD.
 //! - `dedup`: ventana deslizante de 128 bits en O(1) con política *first-packet-wins*.
+//! - `ippkt`: paquete IPv4/UDP interior que viaja en DATA; lo comparten cliente y relay.
 //! - `stats`: RTT, jitter RFC 3550 y pérdida de las sondas.
 //!
 //! El crate no hace E/S, así que todo se prueba con tests unitarios.
@@ -15,6 +16,7 @@
 pub mod crypto;
 pub mod dedup;
 pub mod frame;
+pub mod ippkt;
 pub mod stats;
 
 pub use crypto::{CryptoError, Psk, SealedPacket, PSK_LEN, TAG_LEN};

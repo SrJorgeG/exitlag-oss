@@ -1,14 +1,20 @@
 //! CLI del cliente `exitlag-client`.
 
-use std::net::SocketAddr;
+use std::collections::BTreeSet;
+use std::io::IsTerminal;
+use std::net::{SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{bail, Context};
 use clap::{Args, Parser, Subcommand};
-use exitlag_client::config::GamesConfig;
+use exitlag_client::bench::{run_bench, BenchOptions, DEFAULT_TARGETS};
+use exitlag_client::bench_json;
+use exitlag_client::config::{resolve_config_path, GamesConfig, BENCH_PROFILE};
+use exitlag_client::discover;
+use exitlag_client::egress::Egress;
 use exitlag_client::probe::{run_probes, ProbeOptions};
-use exitlag_client::tun::{backend_name, open_tunnel, TunnelConfig};
+use exitlag_client::up::{self, UpOptions};
 use exitlag_proto::Psk;
 
 /// Cliente de ExitLag OSS (protocolo UDP v0.1).
@@ -23,10 +29,15 @@ struct Cli {
 enum Command {
     /// Mide RTT, jitter y pérdida hacia un relay con sondas PROBE cifradas.
     Probe(ProbeArgs),
-    /// Arranca el túnel de una ruta para un juego (esqueleto en esta fase).
-    Run(RunArgs),
-    /// Carga y valida configs/games.toml.
-    CheckConfig(CheckConfigArgs),
+    /// Arranca el túnel para jugar. Requiere administrador (o root).
+    #[command(alias = "run")]
+    Up(UpArgs),
+    /// Compara la ruta directa con la ruta por el relay. No requiere administrador.
+    Bench(BenchArgs),
+    /// Lista los destinos UDP de una captura de pktmon o tcpdump en texto.
+    Discover(DiscoverArgs),
+    /// Carga y valida games.toml.
+    CheckConfig(ConfigArg),
 }
 
 #[derive(Debug, Args)]
@@ -53,6 +64,7 @@ impl PskArgs {
             let text = std::fs::read_to_string(p)
                 .with_context(|| format!("no se pudo leer la PSK de {}", p.display()))?;
             let line = text
+                .trim_start_matches('\u{feff}') // BOM del Bloc de notas
                 .lines()
                 .map(str::trim)
                 .find(|l| !l.is_empty() && !l.starts_with('#'))
@@ -88,54 +100,167 @@ struct ProbeArgs {
 }
 
 #[derive(Debug, Args)]
-struct RunArgs {
-    /// Relay de egreso (host:puerto).
+struct ConfigArg {
+    /// Perfiles de juego. Por defecto games.toml en la carpeta actual, junto al
+    /// ejecutable o en configs/.
+    #[arg(long, alias = "games-config")]
+    config: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct UpArgs {
+    /// Relay de egreso (IPv4:puerto).
     #[arg(long)]
     relay: SocketAddr,
     #[command(flatten)]
     psk: PskArgs,
-    /// Perfiles de juego.
-    #[arg(long, default_value = "configs/games.toml")]
-    games_config: PathBuf,
-    /// Juego cuyo perfil se enruta por el túnel (cs2, valorant, r6s).
+    #[command(flatten)]
+    config: ConfigArg,
+    /// Juego cuyo perfil se enruta por el túnel (r6s, cs2...).
     #[arg(long)]
     game: String,
     /// Nombre de la interfaz de túnel.
     #[arg(long)]
     tun_name: Option<String>,
-    /// Solo valida la configuración y muestra las rutas previstas, sin abrir el TUN.
+    /// Muestra las rutas previstas sin cambiar nada en el equipo.
     #[arg(long)]
     dry_run: bool,
 }
 
 #[derive(Debug, Args)]
-struct CheckConfigArgs {
-    /// Fichero de perfiles de juego.
-    #[arg(long, default_value = "configs/games.toml")]
-    games_config: PathBuf,
+struct BenchArgs {
+    /// Relay (IPv4:puerto).
+    #[arg(long)]
+    relay: SocketAddrV4,
+    #[command(flatten)]
+    psk: PskArgs,
+    /// Destino IPv4:puerto; se puede repetir. El 53 se pregunta por DNS, el 123 por NTP
+    /// y el resto debe devolver eco. El relay tiene que permitirlo en su games.toml.
+    #[arg(long)]
+    target: Vec<SocketAddrV4>,
+    /// Preguntas por destino y ruta.
+    #[arg(long, default_value_t = 40, value_parser = clap::value_parser!(u16).range(1..=10_000))]
+    count: u16,
+    /// Intervalo entre preguntas, en milisegundos.
+    #[arg(long, default_value_t = 500, value_parser = clap::value_parser!(u64).range(20..=60_000))]
+    interval_ms: u64,
+    /// Espera máxima de cada respuesta, en milisegundos.
+    #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u64).range(1..=60_000))]
+    timeout_ms: u64,
+    /// Guarda además el resultado y todas las muestras en este fichero JSON.
+    // Si se repite vale la última: así bench-r6s.bat admite otro --json.
+    #[arg(long, value_name = "FICHERO", overrides_with = "json")]
+    json: Option<PathBuf>,
 }
 
-fn check_config(args: &CheckConfigArgs) -> anyhow::Result<()> {
-    let cfg = GamesConfig::load(&args.games_config)?;
+#[derive(Debug, Args)]
+struct DiscoverArgs {
+    /// Texto de 'pktmon etl2txt' o 'tcpdump -nn'.
+    #[arg(long)]
+    input: PathBuf,
+    /// Fichero con los puertos UDP locales del juego, uno por línea.
+    #[arg(long)]
+    local_ports: Option<PathBuf>,
+    /// Perfil con el que comparar.
+    #[arg(long, default_value = "r6s")]
+    game: String,
+    #[command(flatten)]
+    config: ConfigArg,
+}
+
+fn check_config(args: &ConfigArg) -> anyhow::Result<()> {
+    let path = resolve_config_path(args.config.as_deref())?;
+    let cfg = GamesConfig::load(&path)?;
     println!(
         "{}: OK (MTU {}, duplicación {})",
-        args.games_config.display(),
+        path.display(),
         cfg.defaults.tunnel_mtu,
         cfg.defaults.dup_mode
     );
     for (id, g) in &cfg.games {
+        let note = match id.as_str() {
+            BENCH_PROFILE => " (solo para bench)",
+            _ if g.cidrs.is_empty() => " (AVISO: sin prefijos, 'up' no lo acepta; usa discover)",
+            _ => "",
+        };
         println!(
-            "  {id}: {} · {} puertos/rangos UDP · {} prefijos{}",
+            "  {id}: {} · {} puertos/rangos UDP · {} prefijos{note}",
             g.name.as_deref().unwrap_or(id),
             g.udp_ports.len(),
             g.cidrs.len(),
-            if g.cidrs.is_empty() {
-                " (pendiente de descubrimiento)"
-            } else {
-                ""
-            }
         );
     }
+    Ok(())
+}
+
+async fn bench(args: BenchArgs) -> anyhow::Result<()> {
+    // Antes de medir, para no descubrir al final que no se puede guardar.
+    if let Some(p) = &args.json {
+        bench_json::check_path(p)?;
+    }
+    let targets = if args.target.is_empty() {
+        DEFAULT_TARGETS
+            .iter()
+            .map(|(t, _)| t.parse().expect("destino por defecto válido"))
+            .collect()
+    } else {
+        args.target
+    };
+    let opts = BenchOptions {
+        relay: args.relay,
+        psk: args.psk.load()?,
+        targets,
+        count: args.count,
+        interval: Duration::from_millis(args.interval_ms),
+        timeout: Duration::from_millis(args.timeout_ms),
+    };
+    // Atado a la conexión normal: con el túnel abierto, "directo" sigue siendo directo.
+    let egress = Egress::detect(*args.relay.ip())?;
+    let wait = opts.interval * (u32::from(opts.count) + 1) + opts.timeout;
+    println!("Midiendo unos {} segundos...\n", wait.as_secs());
+    let report = run_bench(&opts, &egress).await?;
+    print!("{report}");
+    if let Some(p) = &args.json {
+        bench_json::write(&report, p)?;
+        // Por stderr: la tabla de stdout no cambia.
+        eprintln!("\nJSON guardado en {}", p.display());
+    }
+    if report.probe.received == 0 {
+        bail!("el relay no ha contestado a ninguna sonda");
+    }
+    Ok(())
+}
+
+fn run_discover(args: &DiscoverArgs) -> anyhow::Result<()> {
+    let read = |p: &PathBuf| {
+        std::fs::read(p)
+            .map(|b| discover::decode_text(&b))
+            .with_context(|| format!("no se pudo leer {}", p.display()))
+    };
+    let cfg = GamesConfig::load(&resolve_config_path(args.config.config.as_deref())?)?;
+    let rules = cfg
+        .games
+        .get(&args.game)
+        .with_context(|| format!("juego desconocido: {:?}", args.game))?
+        .rules()?;
+    let ports: Option<BTreeSet<u16>> = match &args.local_ports {
+        Some(p) => Some(
+            read(p)?
+                .split_whitespace()
+                .filter_map(|w| w.parse().ok())
+                .collect(),
+        ),
+        None => None,
+    };
+    // Lista vacía: el juego no estaba abierto o Windows no la ha dado.
+    let ports = ports.filter(|p| {
+        if p.is_empty() {
+            println!("Sin puertos locales del juego: se muestran todos los programas.\n");
+        }
+        !p.is_empty()
+    });
+    let remotes = discover::parse_capture(&read(&args.input)?, ports.as_ref());
+    print!("{}", discover::report(&remotes, &rules));
     Ok(())
 }
 
@@ -180,51 +305,12 @@ async fn probe(args: ProbeArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn run(args: RunArgs) -> anyhow::Result<()> {
-    let cfg = GamesConfig::load(&args.games_config)?;
-    let Some(game) = cfg.games.get(&args.game) else {
-        bail!(
-            "juego desconocido: {:?} (disponibles: {})",
-            args.game,
-            cfg.games.keys().cloned().collect::<Vec<_>>().join(", ")
-        );
-    };
-    // La PSK se valida ya, aunque el bucle de datos llegue después.
-    let _psk = args.psk.load()?;
-
-    let mut tun = TunnelConfig {
-        mtu: cfg.defaults.tunnel_mtu,
-        ..TunnelConfig::default()
-    };
-    if let Some(n) = &args.tun_name {
-        tun.name = n.clone();
-    }
-    println!(
-        "juego {} · relay {} · interfaz {} ({}) · MTU {}",
-        args.game,
-        args.relay,
-        tun.name,
-        backend_name(),
-        tun.mtu
-    );
-    println!("prefijos a enrutar por el túnel: {}", game.cidrs.len());
-    for c in &game.cidrs {
-        println!("  {c}");
-    }
-    if game.cidrs.is_empty() {
-        println!("  (ninguno: este juego necesita el modo descubrimiento)");
-    }
-    if args.dry_run {
-        return Ok(());
-    }
-    let dev = open_tunnel(&tun)?;
-    println!("interfaz {} abierta", dev.name());
-    bail!("el bucle de datos del túnel todavía no está implementado; usa --dry-run o el subcomando probe");
-}
-
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // La consola clásica de Windows muestra los códigos de color como basura.
+    let color = cfg!(unix) && std::io::stdout().is_terminal();
     tracing_subscriber::fmt()
+        .with_ansi(color)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
@@ -232,7 +318,19 @@ async fn main() -> anyhow::Result<()> {
         .init();
     match Cli::parse().command {
         Command::Probe(a) => probe(a).await,
-        Command::Run(a) => run(a),
+        Command::Up(a) => {
+            up::run(UpOptions {
+                relay: a.relay,
+                psk: a.psk.load()?,
+                config: resolve_config_path(a.config.config.as_deref())?,
+                game: a.game,
+                tun_name: a.tun_name,
+                dry_run: a.dry_run,
+            })
+            .await
+        }
+        Command::Bench(a) => bench(a).await,
+        Command::Discover(a) => run_discover(&a),
         Command::CheckConfig(a) => check_config(&a),
     }
 }
@@ -252,6 +350,21 @@ mod tests {
         assert!(err.to_string().contains("dos PSK"), "{err}");
         assert!(args(None, Some(&hex)).load().is_ok());
         assert!(args(None, None).load().is_err());
+    }
+
+    #[test]
+    fn documented_command_lines_parse() {
+        for line in [
+            "up --game r6s --relay 51.170.63.198:51821 --psk-file relay-v1.psk",
+            "up --game r6s --relay 51.170.63.198:51821 --psk-file relay-v1.psk --config games.toml",
+            "bench --relay 51.170.63.198:51821 --psk-file relay-v1.psk --target 1.1.1.1:53 --count 5",
+            "bench --json a.json --relay 51.170.63.198:51821 --psk-file relay-v1.psk --json b.json",
+            "discover --input captura.txt --local-ports puertos.txt",
+            "check-config --config games.toml",
+        ] {
+            let args = std::iter::once("exitlag-client").chain(line.split(' '));
+            Cli::try_parse_from(args).unwrap_or_else(|e| panic!("{line}: {e}"));
+        }
     }
 
     #[test]
