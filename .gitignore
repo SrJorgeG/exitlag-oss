@@ -22,3 +22,9 @@ desktop.ini
 *.swp
 *.swo
 *~
+
+# Datos de investigación locales (volcados de SDR/AWS, scripts auxiliares)
+/research/
+
+# Configuraciones de cliente con claves (WireGuard, etc.)
+*.conf

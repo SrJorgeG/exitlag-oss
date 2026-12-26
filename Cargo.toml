@@ -1,0 +1,29 @@
+# Workspace de ExitLag OSS.
+# Cargo.lock se versiona porque el workspace produce binarios (cliente y relay).
+[workspace]
+resolver = "2"
+members = ["crates/proto", "crates/relay", "crates/client"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/SrJorgeG/exitlag-oss"
+
+[workspace.dependencies]
+exitlag-proto = { path = "crates/proto" }
+bytes = "1"
+chacha20poly1305 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "sync", "io-util"] }
+clap = { version = "4", features = ["derive", "env"] }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+anyhow = "1"
+hex = "0.4"
+rand = "0.8"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
